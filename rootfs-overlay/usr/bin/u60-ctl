@@ -14,6 +14,8 @@ const ORIG_IMEI     = '/data/openwrt-custom/state/original-imei.txt';
 const SMS_READ_FILE = '/data/openwrt-custom/state/sms_read.dat';
 const DISM_FILE     = '/data/openwrt-custom/state/dismissed_notifs.dat';
 const APN_CFG       = '/data/openwrt-custom/state/apn-cfg.json';
+const APN_SESSION   = '/tmp/run/u60-apn-session.json';
+const CELLULAR_ENV  = '/tmp/run/u60-5g.env';
 const PLMN_JOB      = '/tmp/u60-plmn-select.json';
 const PLMN_SCAN_LOCK = '/tmp/u60-plmn-scanning';
 const RAT_USER_SET   = '/data/openwrt-custom/state/nas-mode-user-set';
@@ -1440,8 +1442,19 @@ if (cmd == 'signaling') {
 	print(sprintf('%J\n', request));
 } else if (cmd == 'apn-get') {
 	let cfg = safe_json_obj(fs.readfile(APN_CFG));
-	let st = safe_json_obj(fs.readfile(STATE_JSON));
-	let live_apn = st.modem?.data_apn || st.modem?.dnn || '';
+	let wds = fs.readfile(CELLULAR_ENV) || '';
+	let ready = !!match(wds, /(^|\n)READY=1(\n|$)/);
+	let wds_field = ready ? match(wds, /(^|\n)APN=([^\n]*)/) : null;
+	let wds_apn = wds_field ? wds_field[2] : '';
+	let session = ready ? safe_json_obj(fs.readfile(APN_SESSION)) : {};
+	let requested_apn = session.requested_apn || '';
+	let live_apn = wds_apn || session.active_apn || '';
+	let apn_matches_request = requested_apn && live_apn
+		? lc(requested_apn) == replace(lc(live_apn), /\.mnc[0-9]{2,3}\.mcc[0-9]{3}\.gprs$/, '')
+		: null;
+	let digest = session.revision ? match(
+		sh('snapshot=$(cat ' + sq(APN_CFG) + ' 2>/dev/null); printf %s "$snapshot" | sha256sum'),
+		/^[a-f0-9]{64}/) : null;
 	let raw_pdp = uc(trim('' + (cfg.pdp_type || 'IPV4V6')));
 	let norm_pdp = (raw_pdp == 'IPV4' || raw_pdp == 'IP') ? 'IP'
 		: ((raw_pdp == 'IPV6') ? 'IPV6'
@@ -1454,7 +1467,18 @@ if (cmd == 'signaling') {
 		auth: '' + (cfg.auth || 'NONE'),
 		username: '' + (cfg.username || ''),
 		has_password: length('' + (cfg.password || '')) > 0,
-		live_apn
+		live_apn,
+		wds_apn,
+		requested_apn,
+		active_apn_source: live_apn ? (wds_apn ? 'wds' : session.apn_source || '') : '',
+		apn_matches_request,
+		session_ready: ready,
+		session_id: session.id || '',
+		session_matches_config: !!(digest && session.id && digest[0] == session.revision),
+		pdu_ethernet: ready && !!match(wds, /(^|\n)PDU_TYPE=Ethernet(\n|$)/),
+		assigned_ipv4: ready && !!match(wds, /(^|\n)IPV4_ADDR=[^\n]+/) &&
+		               !match(wds, /(^|\n)IPV4_ADDR=0\.0\.0\.0(\n|$)/),
+		assigned_ipv6: ready && !!match(wds, /(^|\n)IPV6_ADDR=[^\n]+/)
 	}));
 } else if (cmd == 'apn-set') {
 	let raw = ARGV[1] || '';
@@ -1527,6 +1551,7 @@ if (cmd == 'signaling') {
 	}
 
 	let apply = 'unchanged';
+	let previous_session = safe_json_obj(fs.readfile(APN_SESSION)).id || '';
 	if (!unchanged) {
 		let tmp = `${APN_CFG}.tmp.${MY_PID}`;
 		let contents = sprintf('%J\n', next_cfg);
@@ -1540,6 +1565,8 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 
+	}
+	if (!unchanged || p.retry === true) {
 		/* u60-5g applies APN settings strictly on the WDS session without overwriting modem IMS profiles */
 		let mobile_enabled = !fs.stat('/data/openwrt-custom/state/mobile-data.disabled') &&
 		                     !fs.stat('/data/openwrt-custom/state/airplane-mode.enabled');
@@ -1560,7 +1587,7 @@ if (cmd == 'signaling') {
 		trigger_slow_refresh();
 	}
 	lock.close();
-	print(sprintf('%J\n', { ok: true, mode, apn, pdp_type: pdp, auth, username, has_password: length(password) > 0, apply }));
+	print(sprintf('%J\n', { ok: true, mode, apn, pdp_type: pdp, auth, username, has_password: length(password) > 0, apply, previous_session }));
 } else if (cmd == 'set-bands') {
 	let lte = replace(ARGV[1] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
 	let sa  = replace(ARGV[2] || 'keep', /[^0-9,a-zA-Z_-]/g, '');

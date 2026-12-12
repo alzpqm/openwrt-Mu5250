@@ -653,11 +653,6 @@ return view.extend({
 			campMeta.textContent = (m.band || '--') + ' (' + (m.bandwidth_mhz || 0) + ' MHz)';
 		}
 
-		var apnLiveEl = document.getElementById('u60-apn-live-meta');
-		if (apnLiveEl) {
-			var curPdp = normPdpType(m.cfg_pdp || st.cfg_pdp || 'IPV4V6');
-			apnLiveEl.textContent = (m.data_apn || m.dnn || '自动默认') + ' · ' + pdpLabelZh(curPdp);
-		}
 
 		var lockBanner = document.getElementById('u60-lk-cell-banner');
 		if (lockBanner) dom.content(lockBanner, this.buildCellLockBanner(st));
@@ -781,7 +776,57 @@ return view.extend({
 		var initAuthVal = String(apnCfg.auth || 'NONE').toUpperCase();
 		if (initAuthVal !== 'PAP' && initAuthVal !== 'CHAP' && initAuthVal !== 'BOTH') initAuthVal = 'NONE';
 		var initUserVal = String(apnCfg.username || '');
-		var livePdpZh   = pdpLabelZh(initPdpVal);
+
+		var apnPending = null, apnSubmitting = false;
+		var apnStatus = E('p', { 'class': 'u60-lk-sub', 'aria-live': 'polite' });
+		var zhApn = /^zh(?:[_-]|$)/i.test(L.env.lang || document.documentElement.lang || '');
+
+		var summarizeApnSession = function(status) {
+			if (!status.ok) return '暫時無法讀取數據連線';
+			if (!status.session_ready) return '蜂巢數據尚未連線';
+			var families = [];
+			if (status.assigned_ipv4) families.push('IPv4');
+			if (status.assigned_ipv6) families.push('IPv6');
+			var detail = status.pdu_ethernet ? 'Ethernet PDU' :
+				(families.length ? families.join(' / ') : '尚未回報 IP 位址');
+			if (status.requested_apn)
+				detail += ' · ' + (zhApn ? '撥號 APN ' : 'Dialed APN ') + status.requested_apn;
+			detail += ' · ' + (zhApn ? '數據承載 APN ' : 'Data bearer APN ');
+			detail += status.live_apn || (zhApn ? '未確認' : 'unverified');
+			if (status.active_apn_source)
+				detail += ' (' + (status.active_apn_source === 'at' ? 'AT' : 'WDS') + ')';
+			if (status.apn_matches_request === false && status.mode === 'manual')
+				detail += zhApn ? ' · 與撥號 APN 不符' : ' · differs from the dialed APN';
+			return detail;
+		};
+		var apnLive = E('b', { 'id': 'u60-apn-live-meta' }, [ summarizeApnSession(apnCfg) ]);
+
+		var refreshApnStatus = function() {
+			return self.fetchApnCfg().then(function(status) {
+				apnLive.textContent = summarizeApnSession(status);
+				if (!apnPending || apnSubmitting) return;
+				if (status.ok && (status.mode !== apnPending.mode ||
+				    status.apn !== apnPending.apn || status.pdp_type !== apnPending.pdp_type)) {
+					apnPending = null;
+					apnStatus.textContent = '儲存的 APN 設定已變更，請重新整理後確認。';
+				} else if (status.session_matches_config && status.session_id &&
+				           status.session_id !== apnPending.previousSession) {
+					var manual = apnPending.mode === 'manual';
+					apnPending = null;
+					if (manual && status.apn_matches_request === false)
+						apnStatus.textContent = zhApn ? '已重撥，但數據承載 APN 與手動設定不同。' :
+							'Redial completed, but the data bearer uses a different APN.';
+					else if (manual && status.apn_matches_request !== true)
+						apnStatus.textContent = zhApn ? '數據已連線，基頻未確認手動 APN。' :
+							'Data connected. The modem did not confirm the manual APN.';
+					else
+						apnStatus.textContent = zhApn ? '已建立新的數據連線。' : 'New data connection established.';
+				} else if (Date.now() >= apnPending.deadline) {
+					apnPending = null;
+					apnStatus.textContent = '設定已儲存，目前尚未確認新的數據連線。可重試撥號。';
+				}
+			});
+		};
 
 		var apnPresets = [
 			[ '',      '自动默认 (随卡匹配)' ],
@@ -839,32 +884,43 @@ return view.extend({
 		});
 
 		var submitApnConfig = function(payload, msgStart) {
-			toastInfo(msgStart || '正在保存 APN 与 PDP 承载配置并重拨蜂窝网络...');
+			if (apnSubmitting) return;
+			apnSubmitting = true;
+			apnStatus.textContent = msgStart || '正在儲存 APN 與 PDP 設定…';
 			return fs.exec('/usr/bin/u60-ctl', [ 'apn-set', JSON.stringify(payload) ]).then(function(res) {
 				var j = {};
 				try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
-				if (j && j.ok) {
-					self.apnHasPassword = !!j.has_password;
-					var passEl = document.getElementById('u60-apn-pass');
-					if (passEl) {
-						passEl.value = '';
-						passEl.placeholder = self.apnHasPassword ? '已保存密码（留空保持不变）' : '无密码可留空';
-					}
-					var pdpTxt = pdpLabelZh(j.pdp_type);
-					var apnTxt = (j.mode === 'manual' && j.apn) ? j.apn : '自动默认';
-					if (j.apply === 'unchanged') {
-						toastInfo('APN 与承载配置未变更，保持当前连接无需重拨');
-					} else if (j.apply === 'deferred') {
-						toastInfo('APN [' + apnTxt + '] 已保存，将在恢复移动数据后自动应用');
-					} else {
-						toastInfo('已应用 APN [' + apnTxt + '] · 承载协议 [' + pdpTxt + ']，正在重新拨号...');
-						window.setTimeout(function() { self.refreshAllFromState(false); }, 3200);
-					}
-				} else {
-					ui.addNotification(null, E('p', 'APN / PDP 配置保存失败：' + ((j && j.error) || (res && res.stderr) || '')), 'warning');
+				if (!j.ok || res.code) {
+					apnPending = null;
+					apnStatus.textContent = j.saved ? '設定已儲存，重撥未啟動。' : 'APN 設定未儲存。';
+					ui.addNotification(null, E('p', apnStatus.textContent + ' ' +
+						(j.error || (res && res.stderr) || '無法讀取回覆')), 'warning');
+					return;
+				}
+				self.apnHasPassword = !!j.has_password;
+				var passEl = document.getElementById('u60-apn-pass');
+				if (passEl && !payload.retry) {
+					passEl.value = '';
+					passEl.placeholder = self.apnHasPassword ? '已儲存密碼（留空維持原值）' : '無密碼可留空';
+				}
+				if (j.apply === 'pending') {
+					apnPending = {
+						mode: j.mode, apn: j.apn, pdp_type: j.pdp_type,
+						previousSession: j.previous_session || '', deadline: Date.now() + 150000
+					};
+					apnStatus.textContent = '已儲存，等待蜂巢數據重新連線…';
+				} else if (j.apply === 'deferred') {
+					apnPending = null;
+					apnStatus.textContent = '已儲存，恢復行動數據後會套用。';
+				} else if (!apnPending) {
+					apnStatus.textContent = '設定未變更。需要重新連線時，請按「重試撥號」。';
 				}
 			}).catch(function(err) {
-				ui.addNotification(null, E('p', 'APN / PDP 请求异常：' + (err && err.message ? err.message : err)), 'danger');
+				apnStatus.textContent = '無法確認 APN 請求結果。';
+				ui.addNotification(null, E('p', apnStatus.textContent + ' ' + err.message), 'danger');
+			}).finally(function() {
+				apnSubmitting = false;
+				return refreshApnStatus();
 			});
 		};
 
@@ -872,8 +928,7 @@ return view.extend({
 			E('div', { 'class': 'u60-lk-sec-hdr' }, [
 				E('div', { 'class': 'u60-lk-sec-title' }, [ 'APN 接入点与 PDP 承载协议' ]),
 				E('span', { 'style': 'font-size:12px;opacity:0.84;' }, [
-					'当前生效：',
-					E('b', { 'id': 'u60-apn-live-meta' }, [ (m.data_apn || apnCfg.live_apn || m.dnn || '自动默认') + ' · ' + livePdpZh ])
+					'目前數據連線　', apnLive
 				])
 			]),
 			presetRow,
@@ -997,7 +1052,14 @@ return view.extend({
 							keep_password: (auth !== 'NONE' && pass === '' && self.apnHasPassword)
 						});
 					}
-				}, [ '应用 APN 与承载配置' ]),
+				}, [ '應用 APN 與承載設定' ]),
+				E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-neutral',
+					'click': function() {
+						return submitApnConfig({ retry: true }, '正在以儲存的 APN 設定重撥…');
+					}
+				}, [ '重試撥號' ]),
 				E('button', {
 					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',
@@ -1020,6 +1082,7 @@ return view.extend({
 					}
 				}, [ '恢复默认自动双栈' ])
 			]),
+			apnStatus,
 			E('p', { 'class': 'u60-lk-sub' }, [
 				'修改 APN 或 PDP 承载协议栈后，蜂窝数据会话将自动重拨生效；支持 IPv4/IPv6 双栈、单栈以及 3GPP 5G SA 二层 Ethernet PDU 会话承载 (rmnet_eth0)。'
 			])
@@ -1241,6 +1304,7 @@ return view.extend({
 					}
 				}
 				self.updateLiveRegions(fresh);
+				if (apnPending) return refreshApnStatus();
 			});
 		}, 4);
 

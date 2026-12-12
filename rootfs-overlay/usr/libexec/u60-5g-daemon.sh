@@ -4,6 +4,8 @@
 set -u
 
 STATE_FILE="/tmp/run/u60-5g.env"
+APN_SESSION="/tmp/run/u60-apn-session.json"
+APN_BACKOFF="/tmp/run/u60-apn-backoff"
 RESOLV_AUTO="/tmp/resolv.conf.d/resolv.conf.auto"
 DIAG_LOADER="/proc/1/root/lib/ld-musl-aarch64.so.1"
 DIAG_LIBPATH="/proc/1/root/usr/lib:/proc/1/root/lib"
@@ -36,7 +38,7 @@ cleanup() {
 		kill -TERM "$QMI_PID" 2>/dev/null || :
 		wait "$QMI_PID" 2>/dev/null || :
 	fi
-	rm -f "$STATE_FILE"
+	rm -f "$STATE_FILE" "$APN_SESSION"
 	: > /tmp/.u60-force-slow 2>/dev/null || :
 	exit 0
 }
@@ -45,6 +47,11 @@ trap cleanup INT TERM
 log() {
 	logger -t u60-5g "$*" 2>/dev/null || :
 	printf '[u60-5g] %s\n' "$*" >&2
+}
+
+uptime_seconds() {
+	read -r uptime _ < /proc/uptime
+	printf '%s\n' "${uptime%%.*}"
 }
 
 optimize_modem_once() {
@@ -228,13 +235,15 @@ cfg_pdp="IPV4V6"
 cfg_auth="NONE"
 cfg_user=""
 cfg_pass=""
-if [ -s "$APN_CFG" ]; then
-	cfg_mode="$(jsonfilter -i "$APN_CFG" -e '@.mode' 2>/dev/null || echo auto)"
-	cfg_apn="$(jsonfilter -i "$APN_CFG" -e '@.apn' 2>/dev/null | tr -cd 'A-Za-z0-9._-' || :)"
-	cfg_pdp="$(jsonfilter -i "$APN_CFG" -e '@.pdp_type' 2>/dev/null || echo IPV4V6)"
-	cfg_auth="$(jsonfilter -i "$APN_CFG" -e '@.auth' 2>/dev/null || echo NONE)"
-	cfg_user="$(jsonfilter -i "$APN_CFG" -e '@.username' 2>/dev/null | tr -d "',\"\r\n" || :)"
-	cfg_pass="$(jsonfilter -i "$APN_CFG" -e '@.password' 2>/dev/null | tr -d "',\"\r\n" || :)"
+apn_snapshot="$(cat "$APN_CFG" 2>/dev/null || :)"
+apn_revision="$(printf '%s' "$apn_snapshot" | sha256sum | awk '{print $1}')"
+if [ -n "$apn_snapshot" ]; then
+	cfg_mode="$(printf '%s' "$apn_snapshot" | jsonfilter -e '@.mode' 2>/dev/null || echo auto)"
+	cfg_apn="$(printf '%s' "$apn_snapshot" | jsonfilter -e '@.apn' 2>/dev/null | tr -cd 'A-Za-z0-9._-' || :)"
+	cfg_pdp="$(printf '%s' "$apn_snapshot" | jsonfilter -e '@.pdp_type' 2>/dev/null || echo IPV4V6)"
+	cfg_auth="$(printf '%s' "$apn_snapshot" | jsonfilter -e '@.auth' 2>/dev/null || echo NONE)"
+	cfg_user="$(printf '%s' "$apn_snapshot" | jsonfilter -e '@.username' 2>/dev/null | tr -d "',\"\r\n" || :)"
+	cfg_pass="$(printf '%s' "$apn_snapshot" | jsonfilter -e '@.password' 2>/dev/null | tr -d "',\"\r\n" || :)"
 	case "$cfg_pdp" in
 		IP|IPV4|ip|ipv4)                 cfg_pdp="IP";       IP_FAM=4 ;;
 		IPV6|ipv6)                       cfg_pdp="IPV6";     IP_FAM=6 ;;
@@ -300,7 +309,7 @@ if [ -f /tmp/run/u60-post-ssr ]; then
 	COLD_FLAG="--cold-init"
 fi
 
-rm -f "$STATE_FILE"
+rm -f "$STATE_FILE" "$APN_SESSION"
 mkdir -p /tmp/run /tmp/resolv.conf.d
 
 # Enable IPv6 forwarding across all interfaces before bringing up rmnet_data0
@@ -413,7 +422,7 @@ if [ "$IP_FAM" = "12" ]; then
 	PROFILE=24
 	[ -n "$eth_apn" ] && APN_ARGS="--apn=$eth_apn"
 	log "Applying 5G L2 Ethernet PDU configuration: cid=24 apn=${eth_apn:-auto} auth=$cfg_auth sub=$SUB"
-elif [ -s "$APN_CFG" ]; then
+elif [ -n "$apn_snapshot" ]; then
 	if [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
 		# Scope custom APNs to the WDS data call; never overwrite stored 3GPP Profile 1
 		# which may belong to IMS / SOS or other dedicated modem services.
@@ -425,6 +434,23 @@ elif [ -s "$APN_CFG" ]; then
 		PROFILE=0
 		export U60_CALL_AUTH=NONE
 		APN_ARGS="--apn=$auto_apn"
+	fi
+fi
+
+# Keep a short host-side cooldown across procd respawns and explicit redials.
+# The modem still owns the actual network backoff timer.
+backoff_key="$(printf '%s\n' "$SUB" "$PROFILE" "$IP_FAM" "$APN_ARGS" | sha256sum | cut -d' ' -f1)"
+if [ -s "$APN_BACKOFF" ] && read -r pending_key retry_at < "$APN_BACKOFF" &&
+	[ "$pending_key" = "$backoff_key" ]; then
+	case "$retry_at" in ''|*[!0-9]*) retry_at=0;; esac
+	now="$(uptime_seconds)"
+	if [ "$retry_at" -gt "$now" ]; then
+		delay=$((retry_at - now))
+		log "WDS reported PDN throttling; next dial in ${delay}s"
+		sleep "$delay" &
+		SLP_PID=$!
+		wait "$SLP_PID" || exit 0
+		SLP_PID=""
 	fi
 fi
 
@@ -440,8 +466,15 @@ QMI_PID=$!
 ready=0
 for _i in $(seq 1 60); do
 	if ! kill -0 "$QMI_PID" 2>/dev/null; then
-		log "u60-qmi-wwan exited prematurely during connection setup"
-		wait "$QMI_PID" 2>/dev/null || :
+		wait "$QMI_PID" 2>/dev/null
+		if [ "$?" -eq 75 ]; then # EX_TEMPFAIL: modem throttled the failed PDU session
+			now="$(uptime_seconds)"
+			(umask 077; printf '%s %s\n' "$backoff_key" "$((now + 120))" > "$APN_BACKOFF.$$") &&
+				mv "$APN_BACKOFF.$$" "$APN_BACKOFF"
+			log "WDS reported PDN throttling; delaying repeated dials"
+		else
+			log "u60-qmi-wwan exited prematurely during connection setup"
+		fi
 		exit 1
 	fi
 	if [ -f "$STATE_FILE" ] && grep -q '^READY=1$' "$STATE_FILE" 2>/dev/null; then
@@ -659,6 +692,27 @@ if [ -n "${CUR_IPA_IFIDX:-}" ] && [ "$CUR_IPA_IFIDX" != "0" ]; then
 	printf '%s\n' "$CUR_DPM_KEY" > /tmp/run/u60-dpm.ifindex 2>/dev/null || :
 fi
 
+# Record the dial request separately from the live data APN. AT is a fallback
+# when this firmware omits the APN from WDS Get Current Settings.
+if [ -n "$apn_revision" ]; then
+	requested_apn="${APN_ARGS#--apn=}"
+	active_apn="${APN:-}"
+	apn_source=""
+	case "$active_apn" in ''|*[!A-Za-z0-9._-]*) active_apn="";; *) apn_source=wds;; esac
+	if [ -z "$active_apn" ] && [ "$IP_FAM" != "12" ]; then
+		active_apn="$(timeout 8 /usr/sbin/u60-nas-ctl at 'AT+CGCONTRDP' 2>/dev/null |
+			python3 /usr/libexec/u60-apn-active "${IPV4_ADDR:-}" "${IPV6_ADDR:-}" 2>/dev/null)" || active_apn=""
+		[ -z "$active_apn" ] || apn_source=at
+	fi
+	(
+		umask 077
+		kill -0 "$QMI_PID" 2>/dev/null || exit 1
+		printf '{"id":"%s.%s","revision":"%s","requested_apn":"%s","active_apn":"%s","apn_source":"%s"}\n' \
+			"$QMI_PID" "$(date +%s)" "$apn_revision" "$requested_apn" "$active_apn" "$apn_source" > "$APN_SESSION.$$" &&
+			mv "$APN_SESSION.$$" "$APN_SESSION"
+	) || :
+fi
+
 # Signal u60-modemd to refresh QCI / AMBR / SIM / WAN state immediately on PDU session up
 : > /tmp/.u60-force-slow 2>/dev/null || :
 if [ -f /tmp/run/u60-post-ssr ]; then
@@ -690,7 +744,7 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 		: > /tmp/run/u60-post-ssr
 		kill -TERM "$QMI_PID" 2>/dev/null || :
 		wait "$QMI_PID" 2>/dev/null || :
-		rm -f "$STATE_FILE"
+		rm -f "$STATE_FILE" "$APN_SESSION"
 		: > /tmp/.u60-force-slow 2>/dev/null || :
 		exit 1
 	fi
@@ -746,7 +800,7 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 		rm -f /tmp/run/u60-dpm.ifindex
 		kill -TERM "$QMI_PID" 2>/dev/null || :
 		wait "$QMI_PID" 2>/dev/null || :
-		rm -f "$STATE_FILE"
+		rm -f "$STATE_FILE" "$APN_SESSION"
 		: > /tmp/.u60-force-slow 2>/dev/null || :
 		exit 1
 	fi
@@ -754,7 +808,7 @@ done
 
 wait "$QMI_PID" 2>/dev/null
 rc=$?
-rm -f "$STATE_FILE"
+rm -f "$STATE_FILE" "$APN_SESSION"
 : > /tmp/.u60-force-slow 2>/dev/null || :
 log "u60-qmi-wwan exited with status $rc"
 exit "$rc"

@@ -5,6 +5,13 @@
 'require rpc';
 'require ui';
 
+var callProfileImsi = rpc.declare({
+	object: 'u60.euicc',
+	method: 'profile_imsi',
+	params: [ 'iccid' ],
+	expect: { '': {} }
+});
+
 var callProfiles = rpc.declare({
 	object: 'u60.euicc',
 	method: 'profiles',
@@ -167,7 +174,7 @@ var ERROR_MESSAGES = {
 	delete_failed: '删除 Profile 失败（请确认该 Profile 已处于停用状态）。',
 	timeout: '读写卡片或连接 SM-DP+ 超时，请检查网络连通性后刷新列表确认状态。',
 	job_failed: '无法启动后台写卡任务，请稍后重试。',
-	rpc_failed: '未能确认 eUICC 管理服务的回复，请刷新列表并查看任务状态。',
+	rpc_failed: '未能確認 eUICC 管理服務的回覆，請重新整理並查看任務狀態。',
 	lpac_failed: 'eUICC 指令执行返回异常，请刷新列表查看最新状态。'
 };
 
@@ -178,6 +185,50 @@ var ACTION_LABELS = {
 	delete: '删除 Profile',
 	notify_sync: '同步待发通知'
 };
+
+function profileText(en, zh) {
+	return /^zh(?:[_-]|$)/i.test(L.env.lang || document.documentElement.lang || '') ? zh : en;
+}
+
+function showProfileDetails(profile) {
+	var inactive = profileText('Available while this profile is enabled.', '此 Profile 啟用後可讀取 IMSI。');
+	var unavailable = profileText('IMSI unavailable for this profile.', '目前無法讀取此 Profile 的 IMSI。');
+	var imsi = E('span', { 'aria-live': 'polite' }, profile.enabled ? profileText('Reading…', '讀取中…') : inactive);
+	var profileClass = {
+		operational: profileText('Operational', '營運用'),
+		provisioning: profileText('Provisioning', '佈建用'),
+		test: profileText('Test', '測試用')
+	}[profile.profile_class];
+	var fields = [
+		[ profileText('Profile name', 'Profile 名稱'), profile.name ],
+		[ profileText('Provider', '電信業者'), profile.provider ],
+		[ profileText('Class', 'Profile 類型'), profileClass ],
+		[ profileText('Status', '狀態'), profile.enabled ? profileText('Enabled', '已啟用') : profileText('Disabled', '停用') ],
+		[ 'ICCID', E('code', {}, profile.id) ],
+		[ 'IMSI', imsi ]
+	];
+	if (profile.nickname) fields.push([ profileText('Nickname', '暱稱'), profile.nickname ]);
+	if (profile.aid) fields.push([ 'ISD-P AID', E('code', {}, profile.aid) ]);
+	ui.showModal(profile.label, [
+		E('table', { 'class': 'table' }, E('tbody', {}, fields.map(function(field) {
+			return E('tr', { 'class': 'tr' }, [
+				E('th', { 'class': 'th', 'scope': 'row' }, field[0]),
+				E('td', { 'class': 'td' }, field[1] || '—')
+			]);
+		}))),
+		E('div', { 'class': 'right' }, E('button', {
+			'type': 'button', 'class': 'btn', 'click': ui.hideModal
+		}, profileText('Close', '關閉')))
+	]);
+	if (profile.enabled) {
+		return callProfileImsi(profile.id).then(function(result) {
+			if (result.ok && /^[0-9]{6,15}$/.test(result.imsi))
+				dom.content(imsi, E('code', {}, result.imsi));
+			else
+				imsi.textContent = result.error === 'imsi_inactive' ? inactive : unavailable;
+		}).catch(function() { imsi.textContent = unavailable; });
+	}
+}
 
 function errText(code) {
 	return ERROR_MESSAGES[code] || ('操作未成功（错误码：' + (code || 'unknown') + '）');
@@ -370,7 +421,7 @@ return view.extend({
 				self.switchRefreshUntil = 0;
 				self.dataState = prof;
 				self.rerenderSections();
-				toastMsg('已重新读取 eUICC Profile。');
+				toastMsg('已重新讀取 eUICC Profile。');
 			} else if (Date.now() >= self.switchRefreshUntil) {
 				self.switchRefreshUntil = 0;
 				self.dataState = { ok: false, error: (prof && prof.error) || 'rpc_failed' };
@@ -665,7 +716,7 @@ return view.extend({
 			]));
 		} else if (this.switchRefreshUntil) {
 			nodes.push(E('div', { 'class': 'u60-eu-banner info', 'role': 'status' },
-				'切换完成，正在重新读取 eUICC Profile…'));
+				'切換完成，正在重新讀取 eUICC Profile…'));
 		} else if (job.phase === 'error' && job.error) {
 			nodes.push(E('div', { 'class': 'u60-eu-banner err' }, [
 				E('span', {}, '⚠️ 上次任务未成功：' + errText(job.error)),
@@ -747,7 +798,10 @@ return view.extend({
 				'click': function() { copyToClipboard(p.id, 'ICCID'); }
 			}, '复制卡号');
 
-			var actBtns = [];
+			var actBtns = [ E('button', {
+				'type': 'button', 'class': 'u60-eu-pill', 'disabled': busy || null,
+				'click': function() { if (!self.isJobBusy()) return showProfileDetails(p); }
+			}, profileText('Details', '詳細資料')) ];
 			if (p.enabled) {
 				actBtns.push(E('span', {
 					'class': 'u60-eu-pill is-warn' + (busy ? ' is-disabled' : ''),

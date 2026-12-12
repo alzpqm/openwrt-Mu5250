@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sysexits.h>
 
 typedef struct {
     GMainLoop *loop;
@@ -67,6 +68,7 @@ typedef struct {
     gchar live_apn[96];
 
     gboolean shutting_down;
+    gboolean call_throttled;
     int exit_code;
 } AppCtx;
 
@@ -188,7 +190,7 @@ static void finalize_or_fail(AppCtx *ctx)
     if (ctx->ip_family == 12) {
         if (ctx->pdh4 == 0) {
             g_printerr("u60-qmi-wwan: Ethernet PDU session not established; exiting\n");
-            start_teardown(ctx, 1);
+            start_teardown(ctx, ctx->call_throttled ? EX_TEMPFAIL : 1);
             return;
         }
         write_state_and_hold(ctx);
@@ -196,7 +198,7 @@ static void finalize_or_fail(AppCtx *ctx)
     }
     if (ctx->ip4_addr[0] == '\0' && ctx->ip6_addr[0] == '\0') {
         g_printerr("u60-qmi-wwan: neither IPv4 nor IPv6 PDU session established; exiting\n");
-        start_teardown(ctx, 1);
+        start_teardown(ctx, ctx->call_throttled ? EX_TEMPFAIL : 1);
         return;
     }
     write_state_and_hold(ctx);
@@ -239,14 +241,37 @@ static void on_v6_settings_ready(QmiClientWds *client, GAsyncResult *res, AppCtx
     finalize_or_fail(ctx);
 }
 
+static void log_start_failure(AppCtx *ctx, const char *family,
+                              QmiMessageWdsStartNetworkOutput *out, const GError *err)
+{
+    QmiWdsCallEndReason reason;
+    QmiWdsVerboseCallEndReasonType type;
+    gint16 detail;
+    const char *message = err ? err->message : "unknown";
+    int end_reason = out && qmi_message_wds_start_network_output_get_call_end_reason(out, &reason, NULL)
+                   ? (int)reason : -1;
+
+    if (out && qmi_message_wds_start_network_output_get_verbose_call_end_reason(out, &type, &detail, NULL)) {
+        const char *description = qmi_wds_verbose_call_end_reason_get_string(type, detail);
+        if (type == QMI_WDS_VERBOSE_CALL_END_REASON_TYPE_INTERNAL &&
+            (detail == QMI_WDS_VERBOSE_CALL_END_REASON_INTERNAL_PDN_IPV4_CALL_THROTTLED ||
+             detail == QMI_WDS_VERBOSE_CALL_END_REASON_INTERNAL_PDN_IPV6_CALL_THROTTLED))
+            ctx->call_throttled = TRUE;
+        g_printerr("u60-qmi-wwan: %s start_network failed: %s; WDS end=%d detail=%d/%d (%s)\n",
+                   family, message, end_reason, (int)type, (int)detail, description ? description : "unknown");
+    } else {
+        g_printerr("u60-qmi-wwan: %s start_network failed: %s; WDS end=%d\n",
+                   family, message, end_reason);
+    }
+}
+
 static void on_v6_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
 {
     GError *err = NULL;
     QmiMessageWdsStartNetworkOutput *out =
         qmi_client_wds_start_network_finish(client, res, &err);
     if (!out || !qmi_message_wds_start_network_output_get_result(out, &err)) {
-        g_printerr("u60-qmi-wwan: IPv6 start_network failed: %s\n",
-                   err ? err->message : "unknown");
+        log_start_failure(ctx, "IPv6", out, err);
         if (err) g_error_free(err);
         if (out) qmi_message_wds_start_network_output_unref(out);
         /* Continue with IPv4-only if IPv4 succeeded, otherwise fail */
@@ -480,10 +505,7 @@ static void on_v4_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *c
     QmiMessageWdsStartNetworkOutput *out =
         qmi_client_wds_start_network_finish(client, res, &err);
     if (!out || !qmi_message_wds_start_network_output_get_result(out, &err)) {
-        g_printerr("u60-qmi-wwan: %s start_network failed: %s%s\n",
-                   (ctx->ip_family == 12) ? "Ethernet" : "IPv4",
-                   err ? err->message : "unknown",
-                   (ctx->ip_family == 4 || ctx->ip_family == 12) ? "" : "; trying IPv6");
+        log_start_failure(ctx, ctx->ip_family == 12 ? "Ethernet" : "IPv4", out, err);
         if (err) g_error_free(err);
         if (out) qmi_message_wds_start_network_output_unref(out);
         if (ctx->ip_family == 4 || ctx->ip_family == 12) {

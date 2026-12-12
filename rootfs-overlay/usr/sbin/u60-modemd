@@ -2701,6 +2701,7 @@ function build_full_state(ui_active) {
 
 	// WAN interface stats & live bps
 	let env5g = read_live_5g_env();
+	let session = env5g.ready ? safe_json(read_first('/tmp/run/u60-apn-session.json', ''), {}) : {};
 	let wan_if = (env5g.iface == 'rmnet_eth0') ? 'rmnet_eth0' : 'rmnet_data0';
 	let rx_b = read_num(`/sys/class/net/${wan_if}/statistics/rx_bytes`, 0);
 	let tx_b = read_num(`/sys/class/net/${wan_if}/statistics/tx_bytes`, 0);
@@ -3326,7 +3327,9 @@ function build_full_state(ui_active) {
 			ambr_dl_mbps: cached_slow.ambr_dl_mbps,
 			ambr_ul_mbps: cached_slow.ambr_ul_mbps,
 			dnn: cached_slow.dnn,
-			data_apn: env5g.ready ? (env5g.apn || cached_slow.dnn) : '',
+			data_apn: env5g.ready ? (env5g.apn || session.active_apn || '') : '',
+			data_apn_requested: session.requested_apn || '',
+			data_apn_source: env5g.ready ? (env5g.apn ? 'wds' : session.apn_source || '') : '',
 			ambr_source: cached_slow.ambr_source,
 			imei: cached_slow.imei,
 			original_imei: cached_slow.original_imei,

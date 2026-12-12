@@ -3,7 +3,7 @@
 		"description": "Read and manage profiles on the external removable eUICC",
 		"read": {
 			"ubus": {
-				"u60.euicc": [ "card_info", "profiles", "job" ]
+				"u60.euicc": [ "card_info", "profiles", "profile_imsi", "job" ]
 			}
 		},
 		"write": {

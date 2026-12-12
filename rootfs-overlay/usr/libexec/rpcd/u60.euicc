@@ -115,7 +115,7 @@ function netEgressInfo() {
 		              ctx.get('openclash', 'config', 'http_port') || 7893, 10);
 		oc_mode = lc(ctx.get('openclash', 'config', 'proxy_mode') || 'rule');
 	}
-	let def_rt = sh_trim('ip -4 route show default | head -n 1');
+	let def_rt = sh_trim('(ip -4 route show default; ip -6 route show default) | head -n 1');
 	let m_dev = match(def_rt, /\bdev\s+(\S+)/);
 	let def_dev = m_dev ? m_dev[1] : '';
 	return { oc_on, oc_port, oc_mode, def_dev };
@@ -133,8 +133,8 @@ function buildNetworkEnv(trust, extra_env) {
 		 * - Domestic SM-DP+ goes DIRECT; overseas SM-DP+ follows OpenClash rules
 		 * - End-to-end TLS & GSMA/China/Entrust Root CI verification still run strictly inside lpac! */
 		push(parts, `export LPAC_HTTP_PROXY=${sq('http://127.0.0.1:' + eg.oc_port)}`);
-	} else if (eg.def_dev == 'wlan0') {
-		push(parts, 'export LPAC_HTTP_INTERFACE=if!wlan0');
+	} else if (eg.def_dev == 'wlan0' || eg.def_dev == 'rmnet_data0') {
+		push(parts, 'export LPAC_HTTP_INTERFACE=if!' + eg.def_dev);
 	}
 	if (extra_env) {
 		if (extra_env.confirm_code)
@@ -197,7 +197,7 @@ function runLpa(args_cmd, limit, trust, extra_env, track_action) {
 	while ((ln = handle.read('line'))) {
 		let row = parse(ln);
 		if (row.type == 'progress' && track_action && row.payload?.message) {
-			let step_lbl = PROGRESS_ZH[row.payload.message] || '正在处理 eUICC 任务…';
+			let step_lbl = PROGRESS_ZH[row.payload.message] || '正在處理 eUICC 任務…';
 			saveJob('running', track_action, '', step_lbl);
 		} else if (row.type == 'lpa' && type(row.payload) == 'object') {
 			result = row.payload;
@@ -343,6 +343,8 @@ function profileStatus() {
 			nickname: nick,
 			name: pname,
 			provider: spn,
+			profile_class: match(cardText(p.profileClass), /^(operational|provisioning|test)$/) ? p.profileClass : '',
+			aid: match(cardText(p.isdpAid), /^([0-9a-fA-F]{2}){5,16}$/) ? p.isdpAid : '',
 			state: pstate,
 			enabled: pstate == 'enabled'
 		});
@@ -355,6 +357,55 @@ function profileStatus() {
 		profiles,
 		...meta
 	};
+}
+
+function readExternalEf(file) {
+	let handle = fs.popen('timeout 4 /usr/sbin/u60-nas-ctl uim-read-ef external ' + file + ' 2>/dev/null', 'r');
+	if (!handle) return '';
+	let data = lc(trim(handle.read('all') || ''));
+	return handle.close() == 0 ? data : '';
+}
+
+function swapBcd(data) {
+	return replace(data, /(.)(.)/g, '$2$1');
+}
+
+function externalIccid() {
+	let data = readExternalEf('iccid');
+	return match(data, /^[0-9a-f]{20}$/) ? replace(swapBcd(data), /f+$/, '') : '';
+}
+
+function decodeImsi(data) {
+	if (!match(data, /^0[2-8][0-9][19]([0-9a-f]{2}){1,7}$/)) return '';
+	let count = int(substr(data, 1, 1));
+	if (length(data) < (count + 1) * 2) return '';
+	let imsi = substr(data, 2, 1) + swapBcd(substr(data, 4, (count - 1) * 2));
+	if (substr(data, 3, 1) == '1') {
+		if (substr(imsi, -1) != 'f') return '';
+		imsi = substr(imsi, 0, length(imsi) - 1);
+	}
+	return match(imsi, /^[0-9]{6,15}$/) ? imsi : '';
+}
+
+function profileImsi(iccid) {
+	if (type(iccid) != 'string' || !match(iccid, /^[0-9]{18,22}$/))
+		return { ok: false, error: 'invalid_input' };
+	let job = getJob();
+	if (job.phase == 'queued' || job.phase == 'running') return { ok: false, error: 'busy' };
+	if (!ready()) return { ok: false, error: 'backend_missing' };
+	let result = runLpa('profile list', 16);
+	if (!result.ok) return result;
+	if (type(result.data) != 'array') return { ok: false, error: 'lpac_failed' };
+	if (!length(filter(result.data, p => p.iccid == iccid && lc(p.profileState || '') == 'enabled')))
+		return { ok: false, error: 'imsi_inactive' };
+	// EF_IMSI belongs to the exposed USIM. Verify its ICCID on both sides of the read.
+	if (externalIccid() != iccid) return { ok: false, error: 'imsi_unavailable' };
+	let imsi = decodeImsi(readExternalEf('imsi'));
+	let current = externalIccid();
+	let latest = getJob();
+	if (!imsi || current != iccid || latest.phase != job.phase || latest.updated != job.updated)
+		return { ok: false, error: 'imsi_unavailable' };
+	return { ok: true, imsi };
 }
 
 function setNickname(input) {
@@ -499,6 +550,7 @@ if (ARGV[0] == 'list') {
 	reply({
 		card_info: { full_eid: false },
 		profiles: {},
+		profile_imsi: { iccid: '' },
 		job: {},
 		download: { activation_code: '', confirm_code: '', imei: '', trust_profile: '' },
 		enable: { iccid: '' },
@@ -514,6 +566,7 @@ if (ARGV[0] == 'list') {
 	switch (ARGV[1]) {
 	case 'card_info':   reply(cardInfo(payload.full_eid === true)); break;
 	case 'profiles':    reply(profileStatus()); break;
+	case 'profile_imsi': reply(profileImsi(payload.iccid)); break;
 	case 'job':         reply(getJob()); break;
 	case 'nickname':    reply(setNickname(payload)); break;
 	case 'download':

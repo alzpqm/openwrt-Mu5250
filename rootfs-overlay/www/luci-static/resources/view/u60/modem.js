@@ -78,6 +78,9 @@ return view.extend({
 		var p = st.power || {};
 		var cl = m.cell_lock || {};
 		var carriers = m.carriers || [];
+		var zhApn = /^zh(?:[_-]|$)/i.test(L.env.lang || document.documentElement.lang || '');
+		var configuredApn = m.apn_mode === 'manual' ? m.cfg_apn : (zhApn ? '自動' : 'Auto');
+		var source = m.data_apn_source === 'at' ? 'AT' : (m.data_apn_source === 'wds' ? 'WDS' : '');
 
 		var airMode = !!st.airplane_mode;
 		var hasSig = !airMode && !!m.registered && (m.rsrp != null);
@@ -173,7 +176,13 @@ return view.extend({
 				E('div', { 'style': 'font-size:26px;font-weight:800;margin:4px 0;color:#10b981;' }, [
 					m.qci ? ('5QI / QCI ' + m.qci) : (st.ambr_syncing ? '同步中...' : '默认承载')
 				]),
-				E('div', { 'style': 'font-size:12px;opacity:0.85;' }, [ qciDesc(m.qci) + ((m.data_apn || m.dnn) ? ' · APN/DNN: ' + (m.data_apn || m.dnn) : '') ])
+				E('div', { 'style': 'font-size:12px;opacity:0.85;' }, [ qciDesc(m.qci) ]),
+				E('div', { 'style': 'font-size:12px;opacity:0.85;' }, [
+					(zhApn ? '設定 APN ' : 'Configured APN ') + (configuredApn || '—'),
+					m.data_apn_requested ? (zhApn ? ' · 撥號 APN ' : ' · Dialed APN ') + m.data_apn_requested : '',
+					(zhApn ? ' · 數據承載 APN ' : ' · Data bearer APN ') +
+						(source && m.data_apn ? m.data_apn + ' (' + source + ')' : (zhApn ? '未確認' : 'unverified'))
+				])
 			]),
 			E('div', {
 				'style': 'padding:16px 18px;border-radius:12px;border:1px solid rgba(59,130,246,0.3);background:rgba(59,130,246,0.08);'

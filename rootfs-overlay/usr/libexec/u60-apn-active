@@ -1,0 +1,58 @@
+#!/usr/bin/python3
+"""Match dynamic PDP contexts to the addresses of the current WDS data call."""
+
+import csv
+import ipaddress
+import json
+import re
+import sys
+
+
+def context_addresses(field):
+    for token in field.split():
+        try:
+            yield ipaddress.ip_address(token)
+            continue
+        except ValueError:
+            pass
+        octets = token.split(".")
+        if len(octets) in (8, 16, 32):
+            size = 4 if len(octets) == 8 else 16
+            try:
+                yield ipaddress.ip_address(bytes(int(part) for part in octets[:size]))
+            except ValueError:
+                continue
+
+
+def main():
+    expected = {ipaddress.ip_address(value) for value in sys.argv[1:] if value}
+    expected = {address for address in expected if not address.is_unspecified}
+    if not expected:
+        return
+    response = json.load(sys.stdin)
+    if not response.get("ok"):
+        return
+    matches = {address: set() for address in expected}
+    for line in map(str.strip, response.get("response", "").splitlines()):
+        if not line.startswith("+CGCONTRDP:"):
+            continue
+        fields = next(csv.reader([line.split(":", 1)[1]], skipinitialspace=True))
+        if len(fields) < 4:
+            continue
+        apn = re.sub(r"\.mnc[0-9]{2,3}\.mcc[0-9]{3}\.gprs$", "", fields[2], flags=re.I)
+        if not re.fullmatch(r"[a-zA-Z0-9._-]{1,100}", apn):
+            continue
+        for address in context_addresses(fields[3]):
+            if address in matches:
+                matches[address].add((fields[0], apn.lower()))
+    if all(len(rows) == 1 for rows in matches.values()):
+        names = {name for rows in matches.values() for _, name in rows}
+        if len(names) == 1:
+            print(names.pop())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, csv.Error, AttributeError, TypeError):
+        sys.exit(1)
